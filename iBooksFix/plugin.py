@@ -1,27 +1,36 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-
 # This plugin fixes the xhtml toc location in EPUB3 ebooks
 # A bug in iOS iBooks fails to render its toc correctly otherwise
 # Only tested with epubs made with Sigil
-# by djazz
+# Original by djazz; updated for safer save dialog handling
 
-import sys
 import os
-import tempfile
-import shutil
-from lxml import etree
 import re
+import shutil
+import string
+import sys
+import tempfile
 from urllib.parse import urlparse, urlunparse
 
+from lxml import etree
 from epub_utils import epub_zip_up_book_contents
 
-import tkinter
-import tkinter.filedialog as tkinter_filedialog
+try:
+    from PySide6.QtWidgets import QApplication, QFileDialog
+    HAVE_PYSIDE6 = True
+except ImportError:
+    HAVE_PYSIDE6 = False
+    QApplication = None
+    QFileDialog = None
+    import tkinter
+    import tkinter.filedialog as tkinter_filedialog
 
 _USER_HOME = os.path.expanduser("~")
-XHTML_NAMESPACE = 'http://www.w3.org/1999/xhtml'
-NCX_NAMESPACE = 'http://www.daisy.org/z3986/2005/ncx/'
+XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
+NCX_NAMESPACE = "http://www.daisy.org/z3986/2005/ncx/"
+_FILENAME_SANITIZE = re.compile(r'[\xae\0\\|\?\*<":>\+/]')
+SELF_CLOSING_P_RE = re.compile(br"\n\n[/]*/>")
 
 
 def write_file(data, fpath):
@@ -29,186 +38,232 @@ def write_file(data, fpath):
         file_obj.write(data.encode("utf-8"))
 
 
-def replaceHrefs(root, href, oldnavpath, navpath, docType, content):
+
+def replace_hrefs(root, href, oldnavpath, navpath, doc_type, content):
     fullpath = os.path.join(root, href)
-    parser = etree.XMLParser(resolve_entities=False, encoding='utf-8')
-    tree = etree.fromstring(content.encode('utf-8'), parser=parser).getroottree()
-    didReplacements = False
-    if docType == 0:  # other xhtml
-        href_list = tree.findall('.//xhtml:a[@href]', namespaces={'xhtml': XHTML_NAMESPACE})
-        olddiff = os.path.normpath(os.path.relpath(os.path.join(root, oldnavpath), os.path.join(root, os.path.dirname(href))))
-        newdiff = os.path.normpath(os.path.relpath(os.path.join(root, navpath), os.path.join(root, os.path.dirname(href))))
+    parser = etree.XMLParser(resolve_entities=False, encoding="utf-8")
+    tree = etree.fromstring(content.encode("utf-8"), parser=parser).getroottree()
+    did_replacements = False
+
+    if doc_type == 0:
+        href_list = tree.findall('.//xhtml:a[@href]', namespaces={"xhtml": XHTML_NAMESPACE})
+        olddiff = os.path.normpath(
+            os.path.relpath(os.path.join(root, oldnavpath), os.path.join(root, os.path.dirname(href)))
+        )
+        newdiff = os.path.normpath(
+            os.path.relpath(os.path.join(root, navpath), os.path.join(root, os.path.dirname(href)))
+        )
         for link in href_list:
-            parsedurl = urlparse(link.attrib.get('href'))
-            oldhref = os.path.normpath(parsedurl.path)
+            parsed_url = urlparse(link.attrib.get("href"))
+            oldhref = os.path.normpath(parsed_url.path)
             if oldhref == olddiff:
-                parsedurl = parsedurl._replace(path=newdiff)
-                print('in', href, 'replace', link.attrib.get('href'), 'with', urlunparse(parsedurl))
-                link.attrib['href'] = urlunparse(parsedurl)
-                didReplacements = True
-    elif docType == 1:  # nav xhtml
-        href_list = tree.findall('.//xhtml:*[@href]', namespaces={'xhtml': XHTML_NAMESPACE})
-        src_list = tree.findall('.//xhtml:*[@src]', namespaces={'xhtml': XHTML_NAMESPACE})
+                parsed_url = parsed_url._replace(path=newdiff)
+                print("in", href, "replace", link.attrib.get("href"), "with", urlunparse(parsed_url))
+                link.attrib["href"] = urlunparse(parsed_url)
+                did_replacements = True
+
+    elif doc_type == 1:
+        href_list = tree.findall('.//xhtml:*[@href]', namespaces={"xhtml": XHTML_NAMESPACE})
+        src_list = tree.findall('.//xhtml:*[@src]', namespaces={"xhtml": XHTML_NAMESPACE})
         for link in href_list + src_list:
-            attrib = 'href'
-            if not link.attrib.get(attrib, None):
-                attrib = 'src'
-            parsedurl = urlparse(link.attrib.get(attrib))
-            oldhref = os.path.normpath(parsedurl.path)
-            olddiff = os.path.normpath(os.path.join(os.path.dirname(href), parsedurl.path))
-            newdiff = os.path.normpath(os.path.join('Text', os.path.dirname(href), parsedurl.path))
-            if oldhref != olddiff or oldhref == '.':
+            attrib = "href" if link.attrib.get("href") is not None else "src"
+            raw_value = link.attrib.get(attrib)
+            if raw_value is None:
                 continue
-            if newdiff == os.path.join('Text', href):
+
+            parsed_url = urlparse(raw_value)
+            oldhref = os.path.normpath(parsed_url.path)
+            olddiff = os.path.normpath(os.path.join(os.path.dirname(href), parsed_url.path))
+            newdiff = os.path.normpath(os.path.join("Text", os.path.dirname(href), parsed_url.path))
+            if oldhref != olddiff or oldhref == ".":
+                continue
+            if newdiff == os.path.join("Text", href):
                 newdiff = href
-            parsedurl = parsedurl._replace(path=newdiff)
-            print('in', href, 'replace', link.attrib.get(attrib), 'with', urlunparse(parsedurl))
-            link.attrib[attrib] = urlunparse(parsedurl)
-            didReplacements = True
-    elif docType == 2:  # toc ncx
-        olddiff = os.path.normpath(os.path.relpath(os.path.join(root, oldnavpath), os.path.join(root, os.path.dirname(href))))
-        newdiff = os.path.normpath(os.path.relpath(os.path.join(root, navpath), os.path.join(root, os.path.dirname(href))))
-        href_list = tree.findall('.//xml:navPoint/xml:content[@src]', namespaces={'xml': NCX_NAMESPACE})
+            parsed_url = parsed_url._replace(path=newdiff)
+            print("in", href, "replace", link.attrib.get(attrib), "with", urlunparse(parsed_url))
+            link.attrib[attrib] = urlunparse(parsed_url)
+            did_replacements = True
+
+    elif doc_type == 2:
+        olddiff = os.path.normpath(
+            os.path.relpath(os.path.join(root, oldnavpath), os.path.join(root, os.path.dirname(href)))
+        )
+        newdiff = os.path.normpath(
+            os.path.relpath(os.path.join(root, navpath), os.path.join(root, os.path.dirname(href)))
+        )
+        href_list = tree.findall('.//xml:navPoint/xml:content[@src]', namespaces={"xml": NCX_NAMESPACE})
         for link in href_list:
-            parsedurl = urlparse(link.attrib.get('src'))
-            oldhref = os.path.normpath(parsedurl.path)
+            parsed_url = urlparse(link.attrib.get("src"))
+            oldhref = os.path.normpath(parsed_url.path)
             if oldhref == olddiff:
-                parsedurl = parsedurl._replace(path=newdiff)
-                print('in', href, 'replace', link.attrib.get('src'), 'with', urlunparse(parsedurl))
-                link.attrib['src'] = urlunparse(parsedurl)
-                didReplacements = True
+                parsed_url = parsed_url._replace(path=newdiff)
+                print("in", href, "replace", link.attrib.get("src"), "with", urlunparse(parsed_url))
+                link.attrib["src"] = urlunparse(parsed_url)
+                did_replacements = True
 
-    if not didReplacements:
-        return
+    if not did_replacements:
+        return content
 
-    content = etree.tostring(tree, pretty_print=True, xml_declaration=True, encoding = 'utf-8')
-    # Re-open self-closing paragraph tags
-    content = re.sub(b'<p[^>/]*/>', '<p></p>', content).decode('utf-8')
-
-    # preserve nbsp
-    content = content.replace(chr(160), '&#160;')
-    # preserve soft hyphen
-    content = content.replace(chr(173), '&#173;')
-
+    content = etree.tostring(tree, pretty_print=True, xml_declaration=True, encoding="utf-8")
+    content = SELF_CLOSING_P_RE.sub(b"\n\n", content).decode("utf-8")
+    content = content.replace(chr(160), " ")
+    content = content.replace(chr(173), "­")
     with open(fullpath, "wb") as file_obj:
         file_obj.write(content.encode("utf-8"))
+    return content
 
 
-# the plugin entry point
+
+def get_output_path_qt(initial_folder, fname):
+    app = QApplication.instance()
+    created_app = False
+    if app is None:
+        app = QApplication(sys.argv)
+        created_app = True
+
+    options = QFileDialog.Options()
+    fpath, _ = QFileDialog.getSaveFileName(
+        None,
+        "Save EPUB As...",
+        os.path.join(initial_folder, fname),
+        "EPUB files (*.epub);;All files (*)",
+        options=options,
+    )
+
+    if created_app:
+        app.quit()
+
+    return fpath
+
+
+
+def get_output_path_tk(initial_folder, fname):
+    root = tkinter.Tk()
+    root.withdraw()
+    root.update_idletasks()
+    try:
+        return tkinter_filedialog.asksaveasfilename(
+            title="Save EPUB As...",
+            initialfile=fname,
+            initialdir=initial_folder,
+            defaultextension=".epub",
+            filetypes=[("EPUB files", "*.epub"), ("All files", "*.*")],
+        )
+    finally:
+        root.destroy()
+
+
+
+def get_output_path(bk):
+    if "OUTPUTFILE" in os.environ:
+        return os.environ["OUTPUTFILE"]
+
+    try:
+        original_path = bk.get_epub_filepath()
+    except AttributeError:
+        original_path = ""
+
+    if original_path:
+        initial_folder = os.path.dirname(original_path)
+        doctitle = os.path.splitext(os.path.basename(original_path))[0]
+    else:
+        initial_folder = _USER_HOME
+        doctitle = "filename"
+
+    fname = cleanup_file_name(doctitle) + ".epub"
+
+    if HAVE_PYSIDE6:
+        return get_output_path_qt(initial_folder, fname)
+    return get_output_path_tk(initial_folder, fname)
+
+
+
 def run(bk):
-
     def ncx_iter():
-        # yields manifest id, href
-        for id in sorted(bk._w.id_to_mime):
-            mime = bk._w.id_to_mime[id]
-            if mime == 'application/x-dtbncx+xml':
-                href = bk._w.id_to_href[id]
-                yield id, href
+        for item_id in sorted(bk._w.id_to_mime):
+            mime = bk._w.id_to_mime[item_id]
+            if mime == "application/x-dtbncx+xml":
+                href = bk._w.id_to_href[item_id]
+                yield item_id, href
 
-    if bk.epub_version() == '2.0':
-        print('EPUB2 doesn\'t require any fixes')
+    if bk.epub_version() == "2.0":
+        print("EPUB2 doesn't require any fixes")
         return 0
 
     navid = None
     oldnavpath = None
-
     for item in bk.manifest_epub3_iter():
         prop = item[3]
         if prop:
-            prop = prop.split(' ')
-            if 'nav' in prop:
+            prop = prop.split(" ")
+            if "nav" in prop:
                 navid = item[0]
                 oldnavpath = item[1]
                 break
+
     if not navid:
-        print('No XHTML TOC')
+        print("No XHTML TOC")
         return 1
 
-    fpath = None
-    if 'OUTPUTFILE' in os.environ:
-        fpath = os.environ['OUTPUTFILE']
-    else:
-        # ask the user where he/she wants to store the new epub
-        # TODO use dc:title from the OPF file instead
-        doctitle = "filename"
-        fname = cleanup_file_name(doctitle) + ".epub"
-        localRoot = tkinter.Tk()
-        localRoot.withdraw()
-        fpath = tkinter_filedialog.asksaveasfilename(
-            parent=localRoot,
-            title="Save EPUB As...",
-            initialfile=fname,
-            initialdir=_USER_HOME,
-            defaultextension=".epub"
-            )
-        # localRoot.destroy()
-        localRoot.quit()
-        if not fpath:
-            print("Saving cancelled by user")
-            return 0
+    fpath = get_output_path(bk)
+    if not fpath:
+        print("Save cancelled")
+        return 1
 
     temp_dir = tempfile.mkdtemp()
+    try:
+        bk.copy_book_contents_to(temp_dir)
+        root = os.path.join(temp_dir, "OEBPS")
 
-    bk.copy_book_contents_to(temp_dir)
-    root = os.path.join(temp_dir, 'OEBPS')
+        navpath = os.path.basename(oldnavpath)
+        os.rename(os.path.join(root, oldnavpath), os.path.join(root, navpath))
+        bk._w.id_to_href[navid] = navpath
+        bk._w.modified["OEBPS/content.opf"] = "file"
 
-    # move the toc file to OEBPS root
-    navpath = os.path.basename(oldnavpath)
-    os.rename(os.path.join(root, oldnavpath), os.path.join(root, navpath))
-    bk._w.id_to_href[navid] = navpath
-    bk._w.modified['OEBPS/content.opf'] = 'file'
+        guide = bk._w.guide
+        for index, item in enumerate(guide):
+            if os.path.normpath(item[2]) == os.path.normpath(oldnavpath):
+                guide[index] = item[0:2] + tuple([navpath])
 
-    # update guide reference
-    guide = bk._w.guide
-    for item in guide:
-        index = guide.index(item)
-        if os.path.normpath(item[2]) == os.path.normpath(oldnavpath):
-            item = item[0:2] + tuple([navpath])
-            guide[index] = item
+        for item_id, href in bk.text_iter():
+            replace_hrefs(root, href, oldnavpath, navpath, 1 if item_id == navid else 0, bk.readfile(item_id))
 
-    # replace references to nav xhtml
-    for itemid, href in bk.text_iter():
-        replaceHrefs(root, href, oldnavpath, navpath, 1 if itemid == navid else 0, bk.readfile(itemid))
+        for item_id, href in ncx_iter():
+            replace_hrefs(root, href, oldnavpath, navpath, 2, bk.readfile(item_id))
 
-    # same as above, but for ncx toc
-    for itemid, href in ncx_iter():
-        replaceHrefs(root, href, oldnavpath, navpath, 2, bk.readfile(itemid))
+        if bk.launcher_version() >= 20190927:
+            opf_name = os.path.basename(bk.get_opfbookpath())
+        else:
+            opf_name = bk._w.opfname
 
-    write_file(bk.get_opf(), os.path.join(root, bk._w.opfname))
+        write_file(bk.get_opf(), os.path.join(root, opf_name))
+        print("Guide:", bk._w.guide)
+        write_file("application/epub+zip", os.path.join(temp_dir, "mimetype"))
 
-    print('Guide:', bk._w.guide)
+        print("Saving EPUB to", fpath)
+        epub_zip_up_book_contents(temp_dir, fpath)
+        print("Output Conversion Complete")
+        return 0
 
-    write_file("application/epub+zip", os.path.join(temp_dir, "mimetype"))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
-    print('Saving EPUB to', fpath)
-
-    epub_zip_up_book_contents(temp_dir, fpath)
-
-    shutil.rmtree(temp_dir)
-
-    print("Output Conversion Complete")
-    # Setting the proper Return value is important.
-    # 0 - means success
-    # anything else means failure
-    return 0
 
 
 def cleanup_file_name(name):
-    import string
-    _filename_sanitize = re.compile(r'[\xae\0\\|\?\*<":>\+/]')
-    substitute='_'
-    one = ''.join(char for char in name if char in string.printable)
-    one = _filename_sanitize.sub(substitute, one)
-    one = re.sub(r'\s', '_', one).strip()
-    one = re.sub(r'^\.+$', '_', one)
-    one = one.replace('..', substitute)
-    # Windows doesn't like path components that end with a period
-    if one.endswith('.'):
-        one = one[:-1]+substitute
-    # Mac and Unix don't like file names that begin with a full stop
-    if len(one) > 0 and one[0:1] == '.':
-        one = substitute+one[1:]
+    substitute = "_"
+    one = "".join(char for char in name if char in string.printable)
+    one = _FILENAME_SANITIZE.sub(substitute, one)
+    one = re.sub(r"\s", "_", one).strip()
+    one = re.sub(r"^\.+$", "_", one)
+    one = one.replace("..", substitute)
+
+    if one.endswith("."):
+        one = one[:-1] + substitute
+    if len(one) > 0 and one[0:1] == ".":
+        one = substitute + one[1:]
     return one
+
 
 
 def main():
